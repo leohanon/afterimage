@@ -222,10 +222,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startRecording() {
         overlay.model.phase = .recording
         setPhase(.recording(Int(Self.recordSeconds)))
-        let start = Date()
         startRecordTimer(interval: 0.1) { [weak self] in
             guard let self, case .recording(let shown) = self.recordPhase else { return }
-            let elapsed = Date().timeIntervalSince(start)
+            // Footage actually captured, not wall-clock time: a camera that's slow
+            // to deliver its first frame doesn't eat into the countdown.
+            let elapsed = self.camera.recordedSeconds ?? 0
             let left = max(0, Int((Self.recordSeconds - elapsed).rounded(.up)))
             let m = self.overlay.model
             m.progress = min(1, elapsed / Self.recordSeconds)
@@ -262,9 +263,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func recordingEnded(_ result: Result<URL, Error>) {
         recordTimer?.invalidate()
-        overlay.hide()
         switch result {
         case .success(let raw):
+            // Keep the overlay up, frozen on the last frame, until the review opens.
+            overlay.freezePreview()
+            overlay.model.phase = .processing
             setPhase(.processing)
             applyState()
             Task {
@@ -272,18 +275,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     try await LoopMaker.makePingPong(from: raw, to: Self.candidateURL)
                     try? FileManager.default.removeItem(at: raw)
                     await MainActor.run {
+                        self.overlay.hide()
                         self.setPhase(.review)
                         self.review.show(candidate: Self.candidateURL, hasCurrentLoop: self.loopDate != nil,
                                          nearBuiltInCamera: self.camera.currentIsBuiltIn)
                     }
                 } catch {
                     await MainActor.run {
+                        self.overlay.hide()
                         self.setPhase(.idle)
                         self.showError(error)
                     }
                 }
             }
         case .failure(let error):
+            overlay.hide()
             setPhase(.idle)
             applyState()
             if case LoopError.cancelled = error { return }

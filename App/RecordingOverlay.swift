@@ -6,7 +6,7 @@ import SwiftUI
 
 /// What the recording overlay shows. AppDelegate drives it.
 final class RecordingOverlayModel: ObservableObject {
-    enum Phase: Equatable { case countdown(Int), recording }
+    enum Phase: Equatable { case countdown(Int), recording, processing }
 
     @Published var phase: Phase = .countdown(3)
     @Published var progress = 0.0        // 0...1 while recording
@@ -41,7 +41,7 @@ final class RecordingOverlay {
         RunLoop.main.add(t, forMode: .common)
         previewTimer = t
         let view = RecordingOverlayView(model: model, previewLayer: previewLayer)
-        let host = NSHostingView(rootView: view)
+        let host = DraggableHostingView(rootView: view)
         host.frame.size = host.fittingSize
 
         let p = OverlayPanel(contentRect: NSRect(origin: .zero, size: host.frame.size),
@@ -51,11 +51,18 @@ final class RecordingOverlay {
         p.hasShadow = true
         p.level = .statusBar
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        p.isMovableByWindowBackground = true  // drag it aside if it covers something
         p.contentView = host
         p.setFrameOrigin(Self.originUnderCamera(size: host.frame.size, builtIn: nearBuiltInCamera))
         p.orderFrontRegardless()
         panel?.orderOut(nil)
         panel = p
+    }
+
+    /// Stops the live picture, leaving the last frame up (while the loop is being made).
+    func freezePreview() {
+        previewTimer?.invalidate()
+        previewTimer = nil
     }
 
     func hide() {
@@ -84,6 +91,11 @@ final class RecordingOverlay {
 /// Being non-activating, it does so without pulling the app (or Zoom's focus) forward.
 private final class OverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+}
+
+/// Lets a drag anywhere outside the buttons move the panel.
+private final class DraggableHostingView<Content: View>: NSHostingView<Content> {
+    override var mouseDownCanMoveWindow: Bool { true }
 }
 
 private struct RecordingOverlayView: View {
@@ -115,6 +127,9 @@ private struct RecordingOverlayView: View {
                         Spacer()
                     }
                     .padding(8)
+                case .processing:
+                    Color.black.opacity(0.45)
+                    ProgressView().controlSize(.large)
                 }
             }
             .frame(width: 320, height: 180)
@@ -130,11 +145,15 @@ private struct RecordingOverlayView: View {
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
-                Button("Cancel", action: model.onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Stop", action: model.onStop)
-                    .disabled(!model.canStop)
-                    .help("Finish now and keep what's been recorded")
+                Group {
+                    Button("Cancel", action: model.onCancel)
+                        .keyboardShortcut(.cancelAction)
+                    Button("Stop", action: model.onStop)
+                        .disabled(!model.canStop)
+                        .help("Finish now and keep what's been recorded")
+                }
+                .opacity(model.phase == .processing ? 0 : 1)  // nothing to stop once it's recorded; keeps the size
+                .disabled(model.phase == .processing)
             }
             .controlSize(.small)
         }
@@ -148,6 +167,7 @@ private struct RecordingOverlayView: View {
         switch model.phase {
         case .countdown: "Get ready…"
         case .recording: "\(model.secondsLeft)s left"
+        case .processing: "Making loop…"
         }
     }
 }

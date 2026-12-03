@@ -9,6 +9,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let normalizer = Normalizer()
     private let lock = NSLock()
     private var _latest: CVPixelBuffer?
+    private var _recordedSeconds: Double?
     private var configured = false
 
     private var recorder: Recorder?
@@ -19,6 +20,12 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     var isRunning: Bool { session.isRunning }
+
+    /// Seconds of footage the current recording has captured, or nil before its first frame.
+    var recordedSeconds: Double? {
+        lock.lock(); defer { lock.unlock() }
+        return _recordedSeconds
+    }
 
     /// Every real camera (never Afterimage itself).
     static func availableDevices() -> [AVCaptureDevice] {
@@ -154,8 +161,12 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             if !self.session.isRunning { self.session.startRunning() }
             do {
+                self.lock.lock(); self._recordedSeconds = nil; self.lock.unlock()
                 self.recorder = try Recorder(url: url, seconds: seconds) { [weak self] result in
-                    self?.queue.async { self?.recorder = nil }
+                    self?.queue.async {
+                        self?.recorder = nil
+                        self?.lock.lock(); self?._recordedSeconds = nil; self?.lock.unlock()
+                    }
                     DispatchQueue.main.async { completion(result) }
                 }
             } catch {
@@ -176,8 +187,9 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer), let frame = normalizer.normalize(pb) else { return }
-        lock.lock(); _latest = frame; lock.unlock()
         recorder?.append(frame, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let recorded = recorder?.recordedSeconds
+        lock.lock(); _latest = frame; _recordedSeconds = recorded; lock.unlock()
     }
 }
 
@@ -202,6 +214,7 @@ final class Recorder {
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let seconds: Double
     private var startTime: CMTime?
+    private var lastTime: CMTime?
     private var finished = false
     private var stopRequested = false
     private let completion: (Result<URL, Error>) -> Void
@@ -233,7 +246,16 @@ final class Recorder {
             }
             return
         }
-        if input.isReadyForMoreMediaData { adaptor.append(frame, withPresentationTime: time) }
+        if input.isReadyForMoreMediaData {
+            adaptor.append(frame, withPresentationTime: time)
+            lastTime = time
+        }
+    }
+
+    /// Seconds of footage written so far, or nil before the first frame.
+    var recordedSeconds: Double? {
+        guard let startTime else { return nil }
+        return CMTimeGetSeconds(CMTimeSubtract(lastTime ?? startTime, startTime))
     }
 
     /// Finishes at the next frame instead of waiting for the full duration.
@@ -243,6 +265,7 @@ final class Recorder {
         guard !finished else { return }
         finished = true
         if startTime != nil { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: writer.outputURL)  // don't leave a partial recording behind
         completion(.failure(error))
     }
 
