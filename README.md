@@ -26,6 +26,14 @@ The first launch asks you to approve the camera in **System Settings → General
 
 Loops are stored in the app's sandbox container, under `~/Library/Containers/com.leohanon.Afterimage/`.
 
+## Releasing
+
+1. Bump `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.yml`, and add a `## What's New (version X)` section to `appstore/listing.md` (it becomes the release notes).
+2. Merge to `main` and pull.
+3. `scripts/release.sh` builds, signs with Developer ID, notarizes and staples, then packages `build/ship-<version>/Afterimage.dmg` and `.zip`. Check them, then run `scripts/release.sh --publish` to create the GitHub release, which the site's Download button serves.
+
+It needs a one-time setup outside the repo, described at the top of the script: a Developer ID Application certificate in your keychain, a Developer ID provisioning profile for the app, and an App Store Connect API key for notarizing.
+
 ## License
 
 The code is released under the [MIT License](LICENSE). The Afterimage name and app icon are not covered by it: if you publish your own build, please give it a different name and icon.
