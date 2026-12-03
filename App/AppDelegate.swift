@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settingsWindow = SettingsWindowController()
     private let hotKey = HotKey()
     private let hud = ModeHUD()
+    private let overlay = RecordingOverlay()
+    private let review = ReviewWindowController()
+    private var recordTimer: Timer?
     private var shortcutMonitor: Any?
 
     private let pumpQueue = DispatchQueue(label: "afterimage.pump")
@@ -26,8 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inUse = false
     private let launchDate = Date()
     private var cameraPresent = false
-    private var recordingCountdown: Int?
-    private var processing = false
+    private var recordPhase: RecordPhase = .idle
     private var installStatus = ""
 
     private var mode: Mode = Mode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .live {
@@ -38,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     static let recordSeconds = 10.0
+    static let countdownSeconds = 3
 
     static var supportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -48,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     static var loopURL: URL { supportDir.appendingPathComponent("loop.mp4") }
     static var rawURL: URL { supportDir.appendingPathComponent("raw.mov") }
+    /// A new loop waiting for review; it only replaces `loopURL` once you choose it.
+    static var candidateURL: URL { supportDir.appendingPathComponent("loop-new.mp4") }
 
     // MARK: Lifecycle
 
@@ -65,6 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         installer.activate()
         wireSettings()
+        wireReview()
+        camera.onDevicesChanged = { [weak self] in self?.devicesChanged() }
         hotKey.onPress = { [weak self] in self?.toggleMode() }
 
         // Open at login by default, once; after that the menu toggle decides.
@@ -133,12 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 player.pause()
             case .loop:
                 player.play()
-                if recordingCountdown == nil { camera.stop() }
+                if !recordPhase.needsCamera { camera.stop() }
             }
         } else {
             pumpQueue.async { self.sink.stop() }
             player.pause()
-            if recordingCountdown == nil { camera.stop() }
+            if !recordPhase.needsCamera { camera.stop() }
         }
         updateIcon()
     }
@@ -187,49 +194,141 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: Recording
 
+    /// Shows the overlay under the camera, counts down, then records.
     @objc private func recordLoop() {
-        guard recordingCountdown == nil, !processing else { return }
-        recordingCountdown = Int(Self.recordSeconds)
-        updateIcon()
-        let tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
-            guard let self, let c = self.recordingCountdown, c > 1 else { timer.invalidate(); return }
-            self.recordingCountdown = c - 1
-            self.updateIcon()
-        }
-        // Small delay so you can settle in after clicking the menu.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            self.camera.record(seconds: Self.recordSeconds, to: Self.rawURL) { [weak self] result in
-                tick.invalidate()
-                guard let self else { return }
-                self.recordingCountdown = nil
-                switch result {
-                case .success(let raw):
-                    self.processing = true
-                    self.applyState()
-                    Task {
-                        do {
-                            try await LoopMaker.makePingPong(from: raw, to: Self.loopURL)
-                            try? FileManager.default.removeItem(at: raw)
-                            await MainActor.run {
-                                self.processing = false
-                                self.player.load(Self.loopURL)
-                                if self.inUse, self.mode == .loop { self.player.play() }
-                                self.updateIcon()
-                            }
-                        } catch {
-                            await MainActor.run {
-                                self.processing = false
-                                self.showError(error)
-                                self.updateIcon()
-                            }
-                        }
-                    }
-                case .failure(let error):
-                    self.applyState()
-                    self.showError(error)
-                }
+        guard recordPhase == .idle else { return }
+        camera.start()  // for the preview during the countdown
+        let m = overlay.model
+        m.phase = .countdown(Self.countdownSeconds)
+        m.progress = 0
+        m.secondsLeft = Int(Self.recordSeconds)
+        m.canStop = false
+        m.onCancel = { [weak self] in self?.cancelRecording() }
+        m.onStop = { [weak self] in self?.camera.finishRecording() }
+        overlay.show(frames: { [camera] in camera.latestFrame }, nearBuiltInCamera: camera.currentIsBuiltIn)
+        setPhase(.countdown(Self.countdownSeconds))
+
+        startRecordTimer(interval: 1) { [weak self] in
+            guard let self, case .countdown(let n) = self.recordPhase else { return }
+            if n > 1 {
+                self.overlay.model.phase = .countdown(n - 1)
+                self.setPhase(.countdown(n - 1))
+            } else {
+                self.startRecording()
             }
         }
+    }
+
+    private func startRecording() {
+        overlay.model.phase = .recording
+        setPhase(.recording(Int(Self.recordSeconds)))
+        let start = Date()
+        startRecordTimer(interval: 0.1) { [weak self] in
+            guard let self, case .recording(let shown) = self.recordPhase else { return }
+            let elapsed = Date().timeIntervalSince(start)
+            let left = max(0, Int((Self.recordSeconds - elapsed).rounded(.up)))
+            let m = self.overlay.model
+            m.progress = min(1, elapsed / Self.recordSeconds)
+            m.secondsLeft = left
+            m.canStop = elapsed >= 2
+            if left != shown { self.setPhase(.recording(left)) }
+        }
+        camera.record(seconds: Self.recordSeconds, to: Self.rawURL) { [weak self] result in
+            self?.recordingEnded(result)
+        }
+    }
+
+    /// Keeps ticking while a menu is open (default-mode timers pause then).
+    private func startRecordTimer(interval: TimeInterval, _ tick: @escaping () -> Void) {
+        recordTimer?.invalidate()
+        let t = Timer(timeInterval: interval, repeats: true) { _ in tick() }
+        RunLoop.main.add(t, forMode: .common)
+        recordTimer = t
+    }
+
+    private func cancelRecording() {
+        switch recordPhase {
+        case .countdown:
+            recordTimer?.invalidate()
+            overlay.hide()
+            setPhase(.idle)
+            applyState()
+        case .recording:
+            camera.cancelRecording()  // reported back through recordingEnded
+        default:
+            break
+        }
+    }
+
+    private func recordingEnded(_ result: Result<URL, Error>) {
+        recordTimer?.invalidate()
+        overlay.hide()
+        switch result {
+        case .success(let raw):
+            setPhase(.processing)
+            applyState()
+            Task {
+                do {
+                    try await LoopMaker.makePingPong(from: raw, to: Self.candidateURL)
+                    try? FileManager.default.removeItem(at: raw)
+                    await MainActor.run {
+                        self.setPhase(.review)
+                        self.review.show(candidate: Self.candidateURL, hasCurrentLoop: self.loopDate != nil,
+                                         nearBuiltInCamera: self.camera.currentIsBuiltIn)
+                    }
+                } catch {
+                    await MainActor.run {
+                        self.setPhase(.idle)
+                        self.showError(error)
+                    }
+                }
+            }
+        case .failure(let error):
+            setPhase(.idle)
+            applyState()
+            if case LoopError.cancelled = error { return }
+            showError(error)
+        }
+    }
+
+    private func wireReview() {
+        review.onUse = { [weak self] in
+            guard let self else { return }
+            self.setPhase(.idle)
+            do {
+                try? FileManager.default.removeItem(at: Self.loopURL)
+                try FileManager.default.moveItem(at: Self.candidateURL, to: Self.loopURL)
+            } catch {
+                self.showError(error)
+                return
+            }
+            self.player.load(Self.loopURL)
+            if self.inUse, self.mode == .loop { self.player.play() }
+            self.updateIcon()
+        }
+        review.onRetake = { [weak self] in
+            try? FileManager.default.removeItem(at: Self.candidateURL)
+            self?.setPhase(.idle)
+            self?.recordLoop()
+        }
+        review.onDiscard = { [weak self] in
+            try? FileManager.default.removeItem(at: Self.candidateURL)
+            self?.setPhase(.idle)
+        }
+    }
+
+    private func setPhase(_ phase: RecordPhase) {
+        recordPhase = phase
+        updateIcon()
+    }
+
+    /// A webcam was plugged in or unplugged: the camera itself has already
+    /// switched (see Camera); refresh the lists.
+    private func devicesChanged() {
+        // Looking up webcams connects to the camera system; wait until any camera update is done (see poll()).
+        guard installer.isSettled else { return }
+        settings.webcams = Camera.availableDevices().map { .init(id: $0.uniqueID, name: $0.localizedName) }
+        syncSettings()
     }
 
     private func showError(_ error: Error) {
@@ -321,8 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.webcamDenied = auth == .denied || auth == .restricted
         settings.hasLoop = loopDate != nil
         settings.loopText = loopDescription()
-        settings.recordTitle = recordingCountdown.map { "Recording… \($0)" } ?? (processing ? "Making loop…" : "Record Loop")
-        settings.canRecord = recordingCountdown == nil && !processing
+        settings.recordTitle = recordPhase.title
+        settings.canRecord = recordPhase == .idle
         settings.openAtLogin = SMAppService.mainApp.status == .enabled
         // Looking up webcams connects to the camera system; wait until any camera update is done (see poll()).
         if installer.isSettled { settings.selectedWebcam = camera.currentDeviceID ?? "" }
@@ -346,16 +445,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncSettings()
         guard let button = statusItem?.button else { return }
         button.imagePosition = .imageLeading
-        if let c = recordingCountdown {
+        switch recordPhase {
+        case .countdown(let n), .recording(let n):
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "Recording")
-            button.title = " \(c)"
+            button.title = " \(n)"
             return
+        default: break
         }
         // Three states you can tell apart at a glance:
         //   nothing watching → normal glyph
         //   showing live     → white glyph on green
         //   showing the loop → white glyph on orange
-        button.title = processing ? " …" : ""
+        button.title = recordPhase == .processing ? " …" : ""
         switch (inUse, mode) {
         case (false, _):
             button.image = MenuIcon.image(mode == .live ? .liveIdle : .loopIdle)
@@ -393,9 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loop.state = mode == .loop ? .on : .off
         menu.addItem(.separator())
 
-        let rec = menu.addItem(withTitle: recordingCountdown != nil ? "Recording…" : processing ? "Making loop…" : "Record Loop",
-                               action: #selector(recordLoop), keyEquivalent: "")
-        rec.isEnabled = recordingCountdown == nil && !processing
+        let rec = menu.addItem(withTitle: recordPhase.title, action: #selector(recordLoop), keyEquivalent: "")
+        rec.isEnabled = recordPhase == .idle
         menu.addItem(withTitle: loopDescription(), action: nil, keyEquivalent: "").isEnabled = false
         if loopDate != nil {
             menu.addItem(withTitle: "Show Loop in Finder", action: #selector(revealLoop), keyEquivalent: "")
@@ -429,5 +529,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Calendar.current.isDateInToday(date) { return "Loop recorded today at \(time)" }
         if Calendar.current.isDateInYesterday(date) { return "⚠︎ Loop is from yesterday at \(time)" }
         return "⚠︎ Loop is from \(date.formatted(date: .abbreviated, time: .omitted))"
+    }
+}
+
+/// Where a loop recording is: overlay countdown, recording, building the loop, waiting for review.
+private enum RecordPhase: Equatable {
+    case idle, countdown(Int), recording(Int), processing, review  // Ints are seconds left
+
+    /// The webcam must stay on through the countdown (for the preview) and the recording.
+    var needsCamera: Bool {
+        switch self {
+        case .countdown, .recording: true
+        default: false
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .idle: "Record Loop"
+        case .countdown: "Get ready…"
+        case .recording(let n): "Recording… \(n)"
+        case .processing: "Making loop…"
+        case .review: "Reviewing new loop…"
+        }
     }
 }

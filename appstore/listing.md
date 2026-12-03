@@ -30,7 +30,7 @@ Need a moment away from a video call? Switch to a looping clip of yourself from 
 Afterimage adds a camera to your Mac that shows either your live webcam or a short looping clip of yourself. Choose it once in Zoom, Google Meet, FaceTime, Teams, or any video app, then switch between Live and Loop from the menu bar whenever you need a moment away. The call never sees a camera change.
 
 HOW IT WORKS
-1. Record a 10-second loop of yourself from the menu bar.
+1. Record a 10-second loop of yourself from the menu bar, then keep it or retake it.
 2. In your video app, choose Afterimage as your camera. If it isn't listed, quit the app completely and reopen it.
 3. Switch between Live and Loop anytime.
 
@@ -40,7 +40,10 @@ For the most convincing loop, record a new one right before each call, so your l
 DETAILS
 • Smooth loops: your clip plays forward, then backward, so it never jumps.
 • Honest webcam light: your real webcam only turns on while a video app is using Afterimage, or while you're recording.
-• One loop, kept small: each new recording replaces the last.
+• See what you're recording: a preview with a countdown and the time left appears right under your camera, so you never glance up at the menu bar.
+• Review before it goes live: watch each new loop and keep it or retake it.
+• Follows your webcams: uses the one you picked whenever it's plugged in, and your Mac's own camera when it isn't.
+• One loop, kept small: each new loop you keep replaces the last.
 • Lives in your menu bar and can open at login.
 • At a glance: the menu bar icon turns green when live and orange when looping.
 • Optional keyboard shortcut to switch between Live and Loop from any app.
@@ -53,6 +56,12 @@ Free and open source.
 ## Keywords (100 characters max)
 
 virtual camera,webcam,loop,zoom,meet,teams,video call,meeting,away,break,remote work,facetime
+
+## What's New (version 1.2)
+
+• Recording shows a preview right under your camera, with a 3-second countdown, the time left, and Stop and Cancel buttons, so you never need to glance up at the menu bar.
+• Review each new loop before it goes live: Use This Loop, Retake, or Discard. Your call keeps the old loop until you choose.
+• Afterimage now follows your webcams as you plug and unplug them: it uses the one you picked whenever it's connected and your Mac's own camera when it isn't. An iPhone is only used if you pick it.
 
 ## What's New (version 1.1.1)
 

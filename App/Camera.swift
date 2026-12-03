@@ -28,32 +28,87 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         ).devices.filter { $0.localizedName != CamConfig.deviceName && $0.uniqueID != CamConfig.deviceUID }
     }
 
-    /// The camera chosen in the menu, else a USB webcam, else the built-in one.
+    /// Cameras you have picked, most preferred first. Unplugged ones keep their
+    /// place, so the desk camera wins again as soon as it is plugged back in.
+    static var ranking: [String] {
+        get {
+            if let r = UserDefaults.standard.stringArray(forKey: "webcamRanking") { return r }
+            return UserDefaults.standard.string(forKey: "webcamID").map { [$0] } ?? []  // before 1.2
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "webcamRanking") }
+    }
+
+    /// Picking a camera puts it above every camera that is plugged in right now,
+    /// but not above unplugged ones: choosing the built-in camera while away from
+    /// the desk doesn't demote the desk camera.
+    static func rank(_ id: String, connected: Set<String>) -> [String] {
+        var r = ranking.filter { $0 != id }
+        let i = r.firstIndex { connected.contains($0) } ?? r.endIndex
+        r.insert(id, at: i)
+        return r
+    }
+
+    /// The highest-ranked camera that is plugged in, else a USB webcam, else the
+    /// built-in one. An iPhone (Continuity Camera) is only used if you picked it:
+    /// it also counts as external, and shows up whenever the phone is nearby.
     static func pickDevice() -> AVCaptureDevice? {
         let devices = availableDevices()
-        if let id = UserDefaults.standard.string(forKey: "webcamID"), let d = devices.first(where: { $0.uniqueID == id }) {
-            return d
+        for id in ranking {
+            if let d = devices.first(where: { $0.uniqueID == id }) { return d }
         }
-        return devices.first { $0.deviceType == .external }
+        return devices.first { $0.deviceType == .external && !$0.isContinuityCamera }
             ?? devices.first { $0.deviceType == .builtInWideAngleCamera }
             ?? devices.first
     }
 
+    private var currentDevice: AVCaptureDevice? {
+        (session.inputs.first as? AVCaptureDeviceInput)?.device
+    }
+
+    /// The camera in use, or the one that would be used. Never one that is unplugged.
     var currentDeviceID: String? {
-        (session.inputs.first as? AVCaptureDeviceInput)?.device.uniqueID ?? Self.pickDevice()?.uniqueID
+        if let d = currentDevice, d.isConnected { return d.uniqueID }
+        return Self.pickDevice()?.uniqueID
+    }
+
+    /// Whether the camera that would be used is the Mac's own (for placing the recording overlay).
+    var currentIsBuiltIn: Bool {
+        let d = (currentDevice?.isConnected == true ? currentDevice : nil) ?? Self.pickDevice()
+        return d?.deviceType == .builtInWideAngleCamera
+    }
+
+    /// Called on the main queue after a camera is plugged in or unplugged.
+    var onDevicesChanged: () -> Void = {}
+
+    override init() {
+        super.init()
+        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                guard let self else { return }
+                self.queue.async { self.switchToPreferred() }
+                DispatchQueue.main.async { self.onDevicesChanged() }
+            }
+        }
     }
 
     /// Switches to another webcam (takes effect immediately if running).
     func select(deviceID: String) {
-        UserDefaults.standard.set(deviceID, forKey: "webcamID")
-        queue.async {
-            guard self.configured, let device = Self.pickDevice(),
-                  let input = try? AVCaptureDeviceInput(device: device) else { return }
-            self.session.beginConfiguration()
-            self.session.inputs.forEach { self.session.removeInput($0) }
-            if self.session.canAddInput(input) { self.session.addInput(input) }
-            self.session.commitConfiguration()
-        }
+        let connected = Set(Self.availableDevices().map(\.uniqueID))
+        Self.ranking = Self.rank(deviceID, connected: connected)
+        queue.async { self.switchToPreferred() }
+    }
+
+    /// Moves the session to the preferred camera if it isn't on it already. Runs on `queue`.
+    private func switchToPreferred() {
+        guard configured, let device = Self.pickDevice() else { return }
+        if let current = currentDevice, current.uniqueID == device.uniqueID, current.isConnected { return }
+        guard let input = try? AVCaptureDeviceInput(device: device) else { return }
+        // A recording can't continue on a different camera.
+        recorder?.cancel(LoopError.cameraChanged)
+        session.beginConfiguration()
+        session.inputs.forEach { session.removeInput($0) }
+        if session.canAddInput(input) { session.addInput(input) }
+        session.commitConfiguration()
     }
 
     private func configure() -> Bool {
@@ -109,6 +164,16 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
+    /// Ends the recording now, keeping what was recorded so far.
+    func finishRecording() {
+        queue.async { self.recorder?.finishEarly() }
+    }
+
+    /// Ends the recording and throws it away.
+    func cancelRecording() {
+        queue.async { self.recorder?.cancel(LoopError.cancelled) }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer), let frame = normalizer.normalize(pb) else { return }
         lock.lock(); _latest = frame; lock.unlock()
@@ -117,13 +182,15 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
 }
 
 enum LoopError: LocalizedError {
-    case noCamera, writerFailed(String), emptyRecording
+    case noCamera, writerFailed(String), emptyRecording, cancelled, cameraChanged
 
     var errorDescription: String? {
         switch self {
         case .noCamera: "No webcam found."
         case .writerFailed(let s): "Couldn't write the video: \(s)"
         case .emptyRecording: "The recording had no frames."
+        case .cancelled: "The recording was cancelled."
+        case .cameraChanged: "The webcam changed during the recording. Please record again."
         }
     }
 }
@@ -136,6 +203,7 @@ final class Recorder {
     private let seconds: Double
     private var startTime: CMTime?
     private var finished = false
+    private var stopRequested = false
     private let completion: (Result<URL, Error>) -> Void
 
     init(url: URL, seconds: Double, completion: @escaping (Result<URL, Error>) -> Void) throws {
@@ -156,7 +224,7 @@ final class Recorder {
             writer.startSession(atSourceTime: time)
             startTime = time
         }
-        if CMTimeGetSeconds(CMTimeSubtract(time, startTime!)) >= seconds {
+        if stopRequested || CMTimeGetSeconds(CMTimeSubtract(time, startTime!)) >= seconds {
             finished = true
             input.markAsFinished()
             writer.finishWriting { [writer, completion] in
@@ -166,6 +234,16 @@ final class Recorder {
             return
         }
         if input.isReadyForMoreMediaData { adaptor.append(frame, withPresentationTime: time) }
+    }
+
+    /// Finishes at the next frame instead of waiting for the full duration.
+    func finishEarly() { stopRequested = true }
+
+    func cancel(_ error: Error) {
+        guard !finished else { return }
+        finished = true
+        if startTime != nil { writer.cancelWriting() }
+        completion(.failure(error))
     }
 
     private func fail() {
