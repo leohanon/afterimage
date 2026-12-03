@@ -9,6 +9,7 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let normalizer = Normalizer()
     private let lock = NSLock()
     private var _latest: CVPixelBuffer?
+    private var _recordedSeconds: Double?
     private var configured = false
 
     private var recorder: Recorder?
@@ -19,6 +20,13 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     }
 
     var isRunning: Bool { session.isRunning }
+
+    /// Seconds captured so far by the current recording, or nil before its
+    /// first frame arrives (or when not recording).
+    var recordedSeconds: Double? {
+        lock.lock(); defer { lock.unlock() }
+        return _recordedSeconds
+    }
 
     /// Every real camera (never Afterimage itself).
     static func availableDevices() -> [AVCaptureDevice] {
@@ -99,8 +107,12 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
             }
             if !self.session.isRunning { self.session.startRunning() }
             do {
+                self.lock.lock(); self._recordedSeconds = nil; self.lock.unlock()
                 self.recorder = try Recorder(url: url, seconds: seconds) { [weak self] result in
-                    self?.queue.async { self?.recorder = nil }
+                    self?.queue.async {
+                        self?.recorder = nil
+                        self?.lock.lock(); self?._recordedSeconds = nil; self?.lock.unlock()
+                    }
                     DispatchQueue.main.async { completion(result) }
                 }
             } catch {
@@ -109,21 +121,33 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         }
     }
 
+    /// Ends the current recording now, keeping what was captured so far.
+    func finishRecording() {
+        queue.async { self.recorder?.finish() }
+    }
+
+    /// Ends the current recording and throws it away (completes with `LoopError.cancelled`).
+    func cancelRecording() {
+        queue.async { self.recorder?.cancel() }
+    }
+
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer), let frame = normalizer.normalize(pb) else { return }
-        lock.lock(); _latest = frame; lock.unlock()
         recorder?.append(frame, at: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let recorded = recorder?.recordedSeconds
+        lock.lock(); _latest = frame; _recordedSeconds = recorded; lock.unlock()
     }
 }
 
-enum LoopError: LocalizedError {
-    case noCamera, writerFailed(String), emptyRecording
+enum LoopError: LocalizedError, Equatable {
+    case noCamera, writerFailed(String), emptyRecording, cancelled
 
     var errorDescription: String? {
         switch self {
         case .noCamera: "No webcam found."
         case .writerFailed(let s): "Couldn't write the video: \(s)"
         case .emptyRecording: "The recording had no frames."
+        case .cancelled: "The recording was cancelled."
         }
     }
 }
@@ -135,6 +159,7 @@ final class Recorder {
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
     private let seconds: Double
     private var startTime: CMTime?
+    private var lastTime: CMTime?
     private var finished = false
     private let completion: (Result<URL, Error>) -> Void
 
@@ -156,16 +181,39 @@ final class Recorder {
             writer.startSession(atSourceTime: time)
             startTime = time
         }
-        if CMTimeGetSeconds(CMTimeSubtract(time, startTime!)) >= seconds {
-            finished = true
-            input.markAsFinished()
-            writer.finishWriting { [writer, completion] in
-                if writer.status == .completed { completion(.success(writer.outputURL)) }
-                else { completion(.failure(LoopError.writerFailed(writer.error?.localizedDescription ?? "unknown"))) }
-            }
-            return
+        if CMTimeGetSeconds(CMTimeSubtract(time, startTime!)) >= seconds { return finish() }
+        if input.isReadyForMoreMediaData {
+            adaptor.append(frame, withPresentationTime: time)
+            lastTime = time
         }
-        if input.isReadyForMoreMediaData { adaptor.append(frame, withPresentationTime: time) }
+    }
+
+    /// Seconds of footage written so far, or nil before the first frame.
+    var recordedSeconds: Double? {
+        guard let startTime else { return nil }
+        return CMTimeGetSeconds(CMTimeSubtract(lastTime ?? startTime, startTime))
+    }
+
+    /// Stops recording and saves what was captured. Before any frame arrives
+    /// there's nothing to save, so that counts as cancelling.
+    func finish() {
+        guard !finished else { return }
+        guard startTime != nil else { return cancel() }
+        finished = true
+        input.markAsFinished()
+        writer.finishWriting { [writer, completion] in
+            if writer.status == .completed { completion(.success(writer.outputURL)) }
+            else { completion(.failure(LoopError.writerFailed(writer.error?.localizedDescription ?? "unknown"))) }
+        }
+    }
+
+    /// Stops recording and discards the file.
+    func cancel() {
+        guard !finished else { return }
+        finished = true
+        if startTime != nil { writer.cancelWriting() }
+        try? FileManager.default.removeItem(at: writer.outputURL)
+        completion(.failure(LoopError.cancelled))
     }
 
     private func fail() {

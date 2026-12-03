@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settingsWindow = SettingsWindowController()
     private let hotKey = HotKey()
     private let hud = ModeHUD()
+    private let recordingPanel = RecordingPanel()
     private var shortcutMonitor: Any?
 
     private let pumpQueue = DispatchQueue(label: "afterimage.pump")
@@ -65,6 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         installer.activate()
         wireSettings()
+        wireRecordingPanel()
         hotKey.onPress = { [weak self] in self?.toggleMode() }
 
         // Open at login by default, once; after that the menu toggle decides.
@@ -191,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard recordingCountdown == nil, !processing else { return }
         recordingCountdown = Int(Self.recordSeconds)
         updateIcon()
+        recordingPanel.showRecording(seconds: Self.recordSeconds)
         let tick = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
             guard let self, let c = self.recordingCountdown, c > 1 else { timer.invalidate(); return }
             self.recordingCountdown = c - 1
@@ -206,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case .success(let raw):
                     self.processing = true
                     self.applyState()
+                    self.recordingPanel.showProcessing()
                     Task {
                         do {
                             try await LoopMaker.makePingPong(from: raw, to: Self.loopURL)
@@ -215,10 +219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                 self.player.load(Self.loopURL)
                                 if self.inUse, self.mode == .loop { self.player.play() }
                                 self.updateIcon()
+                                self.recordingPanel.showReview(url: Self.loopURL)
                             }
                         } catch {
                             await MainActor.run {
                                 self.processing = false
+                                self.recordingPanel.close()
                                 self.showError(error)
                                 self.updateIcon()
                             }
@@ -226,10 +232,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 case .failure(let error):
                     self.applyState()
+                    self.recordingPanel.close()
+                    if error as? LoopError == .cancelled { return }
                     self.showError(error)
                 }
             }
         }
+    }
+
+    private func wireRecordingPanel() {
+        recordingPanel.liveFrame = { [camera] in camera.latestFrame }
+        recordingPanel.recordedSeconds = { [camera] in camera.recordedSeconds }
+        recordingPanel.onStop = { [camera] in camera.finishRecording() }
+        recordingPanel.onCancel = { [camera] in camera.cancelRecording() }
+        recordingPanel.onRedo = { [weak self] in self?.recordLoop() }
     }
 
     private func showError(_ error: Error) {
