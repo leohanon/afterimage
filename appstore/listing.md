@@ -57,6 +57,11 @@ Free and open source.
 
 virtual camera,webcam,loop,zoom,meet,teams,video call,meeting,away,break,remote work,facetime
 
+## What's New (version 1.3)
+
+• While a recording becomes a loop, the preview stays up with a "Making loop…" spinner instead of disappearing.
+• The recording countdown follows the footage actually captured, and the preview can be dragged aside.
+
 ## What's New (version 1.2)
 
 • Recording shows a preview right under your camera, with a 3-second countdown, the time left, and Stop and Cancel buttons, so you never need to glance up at the menu bar.

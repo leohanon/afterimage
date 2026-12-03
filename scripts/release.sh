@@ -5,8 +5,7 @@
 #   scripts/release.sh --publish  # ...then create the GitHub release v<version>
 #
 # Before running: bump MARKETING_VERSION and CURRENT_PROJECT_VERSION in project.yml
-# and add a "## What's New (version X)" section to appstore/listing.md, which
-# becomes the release notes.
+# and add a "## X" section to CHANGELOG.md, which becomes the release notes.
 #
 # One-time setup, all outside the repo:
 #  - A "Developer ID Application" certificate (with its private key) in your login keychain.
@@ -16,6 +15,14 @@
 #    PROFILE_NAME is its name (default "Afterimage Developer ID").
 #  - An App Store Connect API key for notarizing: ASC_ENV (default
 #    ~/.config/afterimage/asc.env) is a file that sets ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_PATH.
+#  - Sparkle's update-signing key in your login keychain under the account "afterimage"
+#    (made with Sparkle's `generate_keys --account afterimage`). Its public half is
+#    SUPublicEDKey in App/Updates-Info.plist; installed copies only accept updates signed with it.
+#
+# The release carries appcast.xml, the feed the app's updater reads from
+# releases/latest/download/appcast.xml, so publishing a release is all it takes
+# for installed copies to offer the update. This builds the downloadable app (scheme
+# Afterimage); the App Store build is the AfterimageAppStore scheme, without the updater.
 set -euo pipefail
 
 PUBLISH=false
@@ -35,13 +42,13 @@ BUILD=$(sed -nE 's/^ *CURRENT_PROJECT_VERSION: *"?([^"]+)"? *$/\1/p' project.yml
 TAG="v$VERSION"
 echo "→ Afterimage $VERSION ($BUILD)"
 
-# Release notes: the "What's New" section for this version, as a Markdown list.
-NOTES=$(awk -v h="## What's New (version $VERSION)" '
+# Release notes: this version's section of CHANGELOG.md, a Markdown list.
+NOTES=$(awk -v h="## $VERSION" '
   $0 == h { on = 1; next }
   on && /^## / { exit }
-  on && NF { sub(/^• /, "- "); print }
-' appstore/listing.md)
-[[ -n "$NOTES" ]] || { echo "✗ No \"## What's New (version $VERSION)\" section in appstore/listing.md" >&2; exit 1; }
+  on && NF { print }
+' CHANGELOG.md)
+[[ -n "$NOTES" ]] || { echo "✗ No \"## $VERSION\" section in CHANGELOG.md" >&2; exit 1; }
 
 if $PUBLISH; then
   gh release view "$TAG" >/dev/null 2>&1 && { echo "✗ Release $TAG already exists. Bump the version in project.yml." >&2; exit 1; }
@@ -96,14 +103,44 @@ echo "→ Packaging"
 ditto -c -k --keepParent "$APP" "$OUT/Afterimage.zip"
 zsh scripts/make-dmg.sh "$APP" "$OUT/Afterimage.dmg"
 
+echo "→ Signing the update feed"
+find_sign_update() { find "$ROOT/build/SourcePackages" -path "*artifacts/sparkle/Sparkle/bin/sign_update" 2>/dev/null | head -1; }
+SIGN_UPDATE=$(find_sign_update)
+if [[ -z "$SIGN_UPDATE" ]]; then
+  xcodebuild -resolvePackageDependencies -project Afterimage.xcodeproj -scheme Afterimage -derivedDataPath "$ROOT/build" -quiet
+  SIGN_UPDATE=$(find_sign_update)
+fi
+SIGNATURE=$("$SIGN_UPDATE" --account afterimage "$OUT/Afterimage.dmg")  # sparkle:edSignature="…" length="…"
+[[ "$SIGNATURE" == *edSignature* ]] || { echo "✗ sign_update failed: $SIGNATURE" >&2; exit 1; }
+NOTES_HTML="<ul>$(print -r -- "$NOTES" | sed -E 's#^- (.*)$#<li>\1</li>#' | tr -d '\n')</ul>"
+PUBDATE=$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000")
+cat > "$OUT/appcast.xml" <<APPCAST
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Afterimage</title>
+    <item>
+      <title>Afterimage $VERSION</title>
+      <pubDate>$PUBDATE</pubDate>
+      <sparkle:version>$BUILD</sparkle:version>
+      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[$NOTES_HTML]]></description>
+      <enclosure url="https://github.com/leohanon/afterimage/releases/download/$TAG/Afterimage.dmg" type="application/octet-stream" $SIGNATURE />
+    </item>
+  </channel>
+</rss>
+APPCAST
+xmllint --noout "$OUT/appcast.xml"
+
 if ! $PUBLISH; then
-  echo "✓ Built $OUT/Afterimage.dmg and Afterimage.zip. Run again with --publish to release $TAG."
+  echo "✓ Built $OUT/Afterimage.dmg, Afterimage.zip and appcast.xml. Run again with --publish to release $TAG."
   exit 0
 fi
 
 echo "→ Publishing $TAG"
-gh release create "$TAG" "$OUT/Afterimage.dmg" "$OUT/Afterimage.zip" --target "$(git rev-parse HEAD)" \
+gh release create "$TAG" "$OUT/Afterimage.dmg" "$OUT/Afterimage.zip" "$OUT/appcast.xml" --target "$(git rev-parse HEAD)" \
   --title "Afterimage $VERSION" --notes "$NOTES
 
-Updating: quit Afterimage, open the disk image, drag Afterimage to Applications and choose Replace, then open it. macOS may ask you to approve the camera again in System Settings. Then choose Afterimage again in your video app, or reopen that app."
-echo "✓ Released $TAG. The site's Download button now serves it."
+Updating: choose Check for Updates… in the Afterimage menu (from 1.3 on), or quit Afterimage, open the disk image, drag Afterimage to Applications and choose Replace, then open it. macOS may ask you to approve the camera again in System Settings. Then choose Afterimage again in your video app, or reopen that app."
+echo "✓ Released $TAG. The site's Download button now serves it, and installed copies will offer it as an update."

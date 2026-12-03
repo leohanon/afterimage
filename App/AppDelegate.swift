@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settingsWindow = SettingsWindowController()
     private let hotKey = HotKey()
     private let hud = ModeHUD()
+    private let updater = Updater()
     private let overlay = RecordingOverlay()
     private let review = ReviewWindowController()
     private var recordTimer: Timer?
@@ -380,6 +381,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.onSetLoop = { [weak self] loop in self?.mode = loop ? .loop : .live }
         settings.onRecordShortcut = { [weak self] in self?.startRecordingShortcut() }
         settings.onClearShortcut = { [weak self] in self?.hotKey.set(nil); self?.syncSettings() }
+        settings.onCheckForUpdates = { [weak self] in self?.updater.checkForUpdates() }
+        settings.onSetAutoCheckUpdates = { [weak self] on in self?.updater.checksAutomatically = on; self?.syncSettings() }
     }
 
     /// Captures the next key press in the settings window as the Live/Loop shortcut.
@@ -434,6 +437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.shortcut = hotKey.combo?.display
         settings.showingLoop = mode == .loop
         settings.inUse = inUse
+        settings.canUpdate = Updater.isAvailable
+        settings.autoCheckUpdates = updater.checksAutomatically
+    }
+
+    @objc private func checkForUpdates() {
+        updater.checkForUpdates()
     }
 
     @objc private func chooseWebcam(_ sender: NSMenuItem) {
@@ -521,6 +530,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         // Own selector rather than NSApplication.terminate(_:), which macOS 26
         // recognizes as a standard action and decorates with an icon.
+        if Updater.isAvailable {
+            menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        }
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Quit Afterimage", action: #selector(quit), keyEquivalent: "q")
 
