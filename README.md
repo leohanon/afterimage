@@ -4,7 +4,8 @@ A tiny macOS menu-bar app that adds an **Afterimage** virtual camera. Pick it on
 
 - **Live**: passes your real webcam through.
 - **Loop**: plays today's clip on repeat. Clips are saved as forward-then-reverse "ping-pong" loops, so there's no visible jump.
-- **Record Loop**: records 10 s from your webcam and builds the loop. Each new loop replaces the previous one, so only one file is ever kept.
+- **Record Loop**: shows a small preview just under your camera, counts down from 3, then records 10 s (with the time left and a Stop button, so there's no need to look at the menu bar). You then review the new loop and choose **Use This Loop**, **Retake** or **Discard**; your current loop stays until you choose. Only one loop file is ever kept.
+- **Webcam choice follows what's plugged in**: the app remembers the cameras you've picked, in order, and uses the highest-ranked one that's connected, switching as cameras come and go. Picking the built-in camera while your desk camera is unplugged doesn't demote the desk camera.
 - The real webcam only runs while some app is actually using Afterimage.
 - The menu-bar icon turns **green** while a call sees your live webcam and **orange** while it sees your loop.
 - Optional keyboard shortcut (in Settings) switches between Live and Loop from any app, with a brief on-screen confirmation, so it works even when a crowded menu bar hides the icon. Settings also has a Live/Loop switch.
