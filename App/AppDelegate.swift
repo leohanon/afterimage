@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settingsWindow = SettingsWindowController()
     private let hotKey = HotKey()
     private let hud = ModeHUD()
+    private let updater = Updater()
     private let overlay = RecordingOverlay()
     private let review = ReviewWindowController()
     private var recordTimer: Timer?
@@ -222,10 +223,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startRecording() {
         overlay.model.phase = .recording
         setPhase(.recording(Int(Self.recordSeconds)))
-        let start = Date()
         startRecordTimer(interval: 0.1) { [weak self] in
             guard let self, case .recording(let shown) = self.recordPhase else { return }
-            let elapsed = Date().timeIntervalSince(start)
+            // Footage actually captured, not wall-clock time: a camera that's slow
+            // to deliver its first frame doesn't eat into the countdown.
+            let elapsed = self.camera.recordedSeconds ?? 0
             let left = max(0, Int((Self.recordSeconds - elapsed).rounded(.up)))
             let m = self.overlay.model
             m.progress = min(1, elapsed / Self.recordSeconds)
@@ -262,9 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func recordingEnded(_ result: Result<URL, Error>) {
         recordTimer?.invalidate()
-        overlay.hide()
         switch result {
         case .success(let raw):
+            // Keep the overlay up, frozen on the last frame, until the review opens.
+            overlay.freezePreview()
+            overlay.model.phase = .processing
             setPhase(.processing)
             applyState()
             Task {
@@ -272,18 +276,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     try await LoopMaker.makePingPong(from: raw, to: Self.candidateURL)
                     try? FileManager.default.removeItem(at: raw)
                     await MainActor.run {
+                        self.overlay.hide()
                         self.setPhase(.review)
                         self.review.show(candidate: Self.candidateURL, hasCurrentLoop: self.loopDate != nil,
                                          nearBuiltInCamera: self.camera.currentIsBuiltIn)
                     }
                 } catch {
                     await MainActor.run {
+                        self.overlay.hide()
                         self.setPhase(.idle)
                         self.showError(error)
                     }
                 }
             }
         case .failure(let error):
+            overlay.hide()
             setPhase(.idle)
             applyState()
             if case LoopError.cancelled = error { return }
@@ -374,6 +381,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.onSetLoop = { [weak self] loop in self?.mode = loop ? .loop : .live }
         settings.onRecordShortcut = { [weak self] in self?.startRecordingShortcut() }
         settings.onClearShortcut = { [weak self] in self?.hotKey.set(nil); self?.syncSettings() }
+        settings.onCheckForUpdates = { [weak self] in self?.updater.checkForUpdates() }
+        settings.onSetAutoCheckUpdates = { [weak self] on in self?.updater.checksAutomatically = on; self?.syncSettings() }
     }
 
     /// Captures the next key press in the settings window as the Live/Loop shortcut.
@@ -428,6 +437,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settings.shortcut = hotKey.combo?.display
         settings.showingLoop = mode == .loop
         settings.inUse = inUse
+        settings.canUpdate = Updater.isAvailable
+        settings.autoCheckUpdates = updater.checksAutomatically
+    }
+
+    @objc private func checkForUpdates() {
+        updater.checkForUpdates()
     }
 
     @objc private func chooseWebcam(_ sender: NSMenuItem) {
@@ -515,6 +530,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         // Own selector rather than NSApplication.terminate(_:), which macOS 26
         // recognizes as a standard action and decorates with an icon.
+        if Updater.isAvailable {
+            menu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        }
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         menu.addItem(withTitle: "Quit Afterimage", action: #selector(quit), keyEquivalent: "q")
 

@@ -20,6 +20,8 @@ final class SettingsModel: ObservableObject {
     @Published var recordingShortcut = false
     @Published var showingLoop = false
     @Published var inUse = false
+    @Published var canUpdate = false        // the downloadable build; the App Store updates its own
+    @Published var autoCheckUpdates = false
 
     var onRecord: () -> Void = {}
     var onApprove: () -> Void = {}
@@ -30,6 +32,8 @@ final class SettingsModel: ObservableObject {
     var onSetLoop: (Bool) -> Void = { _ in }
     var onRecordShortcut: () -> Void = {}
     var onClearShortcut: () -> Void = {}
+    var onCheckForUpdates: () -> Void = {}
+    var onSetAutoCheckUpdates: (Bool) -> Void = { _ in }
 }
 
 struct SettingsView: View {
@@ -118,6 +122,19 @@ struct SettingsView: View {
                         Text(model.recordingShortcut ? "Use ⌘, ⌥ or ⌃ with a key. Esc to cancel."
                                                      : "Optional. Works from any app.")
                             .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if model.canUpdate {
+                    row("Updates") {
+                        VStack(alignment: .trailing, spacing: 4) {
+                            HStack {
+                                Toggle("Check automatically", isOn: Binding(get: { model.autoCheckUpdates },
+                                                                            set: { model.onSetAutoCheckUpdates($0) }))
+                                Button("Check Now", action: model.onCheckForUpdates)
+                            }
+                            Text("Checks GitHub once a day. Sends nothing about you.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                 }
                 row("Open at login") {
